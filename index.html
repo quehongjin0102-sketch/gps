@@ -705,8 +705,22 @@
             </a>
           </div>
           <div class="coord-sub-tip">
-            点击上方地图或拖动蓝钉即可选点；点 <b>「打开 GPS Mock」</b> 可直接唤起手机定位软件（若系统弹出选择列表，选 GPS Mock 即可）。
+            点击地图或拖动蓝钉即可选点；点 <b>「打开 GPS Mock」</b> 可直接唤起手机定位软件（若弹出选择列表，选 GPS Mock 即可）。
           </div>
+        </section>
+
+        <!-- 搜索地名跳转（默认展开，置顶显示） -->
+        <section class="card">
+          <div class="card-title">
+            <span>🔍 搜索地名跳转（再放大高德底图点选）</span>
+          </div>
+          <div class="input-row">
+            <input id="searchInput" type="text" placeholder="输入城市/区县/街道，如：龙岩市新罗区西陂" />
+            <button class="btn-primary" onclick="searchPlace()">搜索</button>
+          </div>
+          <div id="searchStatus" class="status-msg"></div>
+          <div id="searchResults" class="search-results"></div>
+          <div class="help-note">提示：免费搜索接口擅长搜市/区/镇/主干道；具体小区或门牌号建议搜到附近后，直接放大<b>高德地图/卫星图</b>点击定位。</div>
         </section>
 
         <!-- 方向微调 -->
@@ -769,20 +783,6 @@
               </div>
             </div>
             <div class="help-note">支持中英文逗号、空格；中国大陆坐标自动判断经纬度前后顺序。</div>
-          </div>
-        </details>
-
-        <!-- 地名搜索 -->
-        <details class="card">
-          <summary>🔍 搜索地名跳转（市 / 区 / 街道）</summary>
-          <div class="details-content">
-            <div class="input-row">
-              <input id="searchInput" type="text" placeholder="如：龙岩市新罗区西陂" />
-              <button class="btn-primary" onclick="searchPlace()">搜索</button>
-            </div>
-            <div id="searchStatus" class="status-msg"></div>
-            <div id="searchResults" class="search-results"></div>
-            <div class="help-note">具体小区或门牌建议搜到街道后，切「高德卫星」直接放大点房顶。</div>
           </div>
         </details>
 
@@ -1119,7 +1119,7 @@
       if (e.key === 'Enter') parseAndJump();
     });
 
-    // ========= 6. 地名搜索 =========
+    // ========= 6. 地名搜索（Nominatim + Photon 双源兜底） =========
     async function searchPlace() {
       const q = document.getElementById('searchInput').value.trim();
       const statusEl = document.getElementById('searchStatus');
@@ -1129,31 +1129,63 @@
       statusEl.textContent = '正在搜索...';
       listEl.innerHTML = '';
 
+      let items = [];
+
+      // 优先 Nominatim
       try {
         const url = `https://nominatim.openstreetmap.org/search?format=json&limit=6&accept-language=zh-CN&q=${encodeURIComponent(q)}`;
         const resp = await fetch(url);
-        if (!resp.ok) throw new Error('HTTP ' + resp.status);
-        const data = await resp.json();
-
-        if (!data || data.length === 0) {
-          statusEl.textContent = '未搜到具体门牌，请改搜区县/街道名，再在上方高德地图放大点选。';
-          return;
+        if (resp.ok) {
+          const data = await resp.json();
+          if (Array.isArray(data) && data.length > 0) {
+            items = data.map((d) => ({
+              label: d.display_name,
+              lat: parseFloat(d.lat),
+              lng: parseFloat(d.lon),
+            }));
+          }
         }
-        statusEl.textContent = `找到 ${data.length} 个结果，点击跳转：`;
-        data.forEach((item) => {
-          const btn = document.createElement('button');
-          btn.className = 'search-item';
-          btn.textContent = item.display_name;
-          btn.onclick = () => {
-            const gcj = wgs84ToGcj02(parseFloat(item.lon), parseFloat(item.lat));
-            setPointFromGcj(gcj.lng, gcj.lat, true, 16);
-            showToast('已跳转，可拖动蓝钉微调');
-          };
-          listEl.appendChild(btn);
-        });
-      } catch {
-        statusEl.textContent = '搜索接口超时，请直接拖动上方高德地图点选。';
+      } catch {}
+
+      // 兜底 Photon
+      if (items.length === 0) {
+        try {
+          const pUrl = `https://photon.komoot.io/api/?q=${encodeURIComponent(q)}&limit=6`;
+          const pResp = await fetch(pUrl);
+          if (pResp.ok) {
+            const pData = await pResp.json();
+            if (pData && Array.isArray(pData.features) && pData.features.length > 0) {
+              items = pData.features.map((f) => {
+                const p = f.properties || {};
+                const label = [p.name, p.street, p.district, p.city, p.state, p.country].filter(Boolean).join(' · ') || q;
+                return {
+                  label,
+                  lng: f.geometry.coordinates[0],
+                  lat: f.geometry.coordinates[1],
+                };
+              });
+            }
+          }
+        } catch {}
       }
+
+      if (items.length === 0) {
+        statusEl.textContent = '未搜到具体门牌，请缩短关键词（如搜区县/街道名），再到高德底图放大点选。';
+        return;
+      }
+
+      statusEl.textContent = `找到 ${items.length} 个结果，点击跳转：`;
+      items.forEach((item) => {
+        const btn = document.createElement('button');
+        btn.className = 'search-item';
+        btn.textContent = item.label;
+        btn.onclick = () => {
+          const gcj = wgs84ToGcj02(item.lng, item.lat);
+          setPointFromGcj(gcj.lng, gcj.lat, true, 16);
+          showToast('已跳转，可拖动蓝钉微调');
+        };
+        listEl.appendChild(btn);
+      });
     }
 
     document.getElementById('searchInput').addEventListener('keydown', (e) => {
