@@ -712,15 +712,35 @@
         <!-- 搜索地名跳转（默认展开，置顶显示） -->
         <section class="card">
           <div class="card-title">
-            <span>🔍 搜索地名跳转（再放大高德底图点选）</span>
+            <span>🔍 搜索地址 / 小区 / 商铺</span>
+            <span class="badge" id="searchEngineBadge">未配高德Key</span>
           </div>
           <div class="input-row">
-            <input id="searchInput" type="text" placeholder="输入城市/区县/街道，如：龙岩市新罗区西陂" />
+            <input id="searchInput" type="text" placeholder="如：龙岩市新罗区锦山壹号、黄竹坑村" />
             <button class="btn-primary" onclick="searchPlace()">搜索</button>
           </div>
           <div id="searchStatus" class="status-msg"></div>
           <div id="searchResults" class="search-results"></div>
-          <div class="help-note">提示：免费搜索接口擅长搜市/区/镇/主干道；具体小区或门牌号建议搜到附近后，直接放大<b>高德地图/卫星图</b>点击定位。</div>
+
+          <!-- 高德免费 Key 配置（仅存在本机浏览器，不上传 GitHub） -->
+          <details id="amapKeyPanel" style="margin-top:10px; border-top:1px dashed var(--border); padding-top:8px;" open>
+            <summary style="font-size:12px; font-weight:600; color:var(--primary); cursor:pointer; user-select:none;">
+              ⚙️ 配置免费高德 Web服务 Key（开启全国小区/门牌秒搜）
+            </summary>
+            <div style="margin-top:8px; display:flex; flex-direction:column; gap:6px;">
+              <div class="input-row">
+                <input id="amapKeyInput" type="text" placeholder="粘贴高德「Web服务」Key（32位字符）" />
+                <button class="btn-primary" onclick="saveAmapKey()">保存</button>
+              </div>
+              <div style="display:flex; gap:6px; flex-wrap:wrap;">
+                <button class="btn-secondary btn-sm" onclick="copyShareUrlWithKey()">📱 复制带Key链接发手机</button>
+                <button class="btn-secondary btn-sm" onclick="clearAmapKey()">清除 Key</button>
+              </div>
+              <div class="help-note" style="margin-top:2px;">
+                Key 仅保存在你当前浏览器本地，不会上传到 GitHub。去高德开放平台申请免费的<b>「Web服务」</b>类型 Key 填入即可（每天免费 5000 次）。
+              </div>
+            </div>
+          </details>
         </section>
 
         <!-- 方向微调 -->
@@ -1119,7 +1139,182 @@
       if (e.key === 'Enter') parseAndJump();
     });
 
-    // ========= 6. 地名搜索（Nominatim + Photon 双源兜底） =========
+    // ========= 6. 地名搜索（优先高德官方 Web服务 JSONP，未配 Key 时兜底 OSM） =========
+    const AMAP_KEY_STORAGE = 'local_gps_picker_amap_key_v1';
+
+    function getAmapKey() {
+      try {
+        return (localStorage.getItem(AMAP_KEY_STORAGE) || '').trim();
+      } catch {
+        return '';
+      }
+    }
+
+    function updateAmapKeyUI() {
+      const key = getAmapKey();
+      const badge = document.getElementById('searchEngineBadge');
+      const input = document.getElementById('amapKeyInput');
+      const panel = document.getElementById('amapKeyPanel');
+      if (input) input.value = key;
+      if (key) {
+        badge.textContent = '已启用高德搜索';
+        badge.className = 'badge badge-green';
+        if (panel) panel.open = false;
+      } else {
+        badge.textContent = '未配高德Key';
+        badge.className = 'badge';
+        if (panel) panel.open = true;
+      }
+    }
+
+    function saveAmapKey() {
+      const val = document.getElementById('amapKeyInput').value.trim();
+      if (!val) {
+        showToast('请先粘贴高德 Web服务 Key');
+        return;
+      }
+      if (val.length < 16) {
+        showToast('Key 格式看起来不完整，请核对后重新粘贴');
+        return;
+      }
+      try {
+        localStorage.setItem(AMAP_KEY_STORAGE, val);
+      } catch {
+        showToast('当前环境不支持本地保存 Key');
+        return;
+      }
+      updateAmapKeyUI();
+      showToast('已保存高德 Key，现在可以搜任意小区/商铺了！');
+    }
+
+    function clearAmapKey() {
+      try {
+        localStorage.removeItem(AMAP_KEY_STORAGE);
+      } catch {}
+      updateAmapKeyUI();
+      showToast('已清除高德 Key');
+    }
+
+    function copyShareUrlWithKey() {
+      const key = getAmapKey() || document.getElementById('amapKeyInput').value.trim();
+      if (!key) {
+        showToast('请先填入并保存高德 Key');
+        return;
+      }
+      const base = window.location.href.split('#')[0];
+      copyText(`${base}#key=${encodeURIComponent(key)}`, '已复制带 Key 链接，发到手机打开一次即自动配置！');
+    }
+
+    function importKeyFromHash() {
+      const hash = window.location.hash || '';
+      const m = hash.match(/key=([A-Za-z0-9_-]+)/);
+      if (m && m[1]) {
+        try {
+          localStorage.setItem(AMAP_KEY_STORAGE, decodeURIComponent(m[1]));
+          history.replaceState(null, '', window.location.pathname + window.location.search);
+          showToast('已自动导入高德搜索 Key！');
+        } catch {}
+      }
+    }
+
+    function jsonpRequest(url, timeoutMs = 8000) {
+      return new Promise((resolve, reject) => {
+        const cbName = 'amapCb_' + Date.now() + '_' + Math.floor(Math.random() * 100000);
+        const script = document.createElement('script');
+        let done = false;
+
+        const cleanup = () => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          delete window[cbName];
+          if (script.parentNode) script.parentNode.removeChild(script);
+        };
+
+        const timer = setTimeout(() => {
+          cleanup();
+          reject(new Error('请求超时'));
+        }, timeoutMs);
+
+        window[cbName] = (data) => {
+          cleanup();
+          resolve(data);
+        };
+
+        script.onerror = () => {
+          cleanup();
+          reject(new Error('网络请求失败'));
+        };
+
+        const sep = url.includes('?') ? '&' : '?';
+        script.src = `${url}${sep}callback=${cbName}`;
+        document.head.appendChild(script);
+      });
+    }
+
+    function explainAmapError(data) {
+      const info = (data && data.info) || '';
+      const code = (data && data.infocode) || '';
+      if (info === 'INVALID_USER_KEY' || code === '10001') {
+        return '高德 Key 无效，请检查是否复制完整。';
+      }
+      if (info === 'USERKEY_PLAT_NOMATCH' || code === '10009') {
+        return 'Key 类型不匹配！请在高德后台选择「Web服务」类型（不要选 Web端 JS API）。';
+      }
+      if (info === 'DAILY_QUERY_OVER_LIMIT' || code === '10003') {
+        return '该高德 Key 今日免费次数已用完。';
+      }
+      if (info === 'INVALID_USER_IP' || code === '10005') {
+        return '高德 Key 设置了 IP 白名单，请在后台清空 IP 白名单。';
+      }
+      return `高德搜索返回错误：${info || code || '未知错误'}`;
+    }
+
+    async function searchWithAmap(q, key) {
+      // 1. 优先 POI 关键词搜索（小区、楼盘、商铺、村庄最全）
+      const poiUrl = `https://restapi.amap.com/v3/place/text?key=${encodeURIComponent(key)}&keywords=${encodeURIComponent(q)}&offset=10&page=1&extensions=base&output=json`;
+      const poiData = await jsonpRequest(poiUrl);
+      if (poiData && poiData.status === '0') {
+        throw new Error(explainAmapError(poiData));
+      }
+      if (poiData && Array.isArray(poiData.pois) && poiData.pois.length > 0) {
+        return poiData.pois
+          .filter((p) => p.location && p.location.includes(','))
+          .map((p) => {
+            const [lng, lat] = p.location.split(',').map(Number);
+            const region = [p.pname, p.cityname, p.adname].filter((v) => v && typeof v === 'string').join('');
+            const addr = typeof p.address === 'string' && p.address ? p.address : '';
+            return {
+              name: p.name,
+              label: `${p.name}${region || addr ? '（' + region + (addr ? ' ' + addr : '') + '）' : ''}`,
+              gcjLng: lng,
+              gcjLat: lat,
+            };
+          });
+      }
+
+      // 2. 兜底：结构化地址地理编码（适合精确到某路某号门牌）
+      const geoUrl = `https://restapi.amap.com/v3/geocode/geo?key=${encodeURIComponent(key)}&address=${encodeURIComponent(q)}&output=json`;
+      const geoData = await jsonpRequest(geoUrl);
+      if (geoData && geoData.status === '0') {
+        throw new Error(explainAmapError(geoData));
+      }
+      if (geoData && Array.isArray(geoData.geocodes) && geoData.geocodes.length > 0) {
+        return geoData.geocodes
+          .filter((g) => g.location && g.location.includes(','))
+          .map((g) => {
+            const [lng, lat] = g.location.split(',').map(Number);
+            return {
+              name: g.formatted_address || q,
+              label: `${g.formatted_address || q}（门牌/地址解析）`,
+              gcjLng: lng,
+              gcjLat: lat,
+            };
+          });
+      }
+      return [];
+    }
+
     async function searchPlace() {
       const q = document.getElementById('searchInput').value.trim();
       const statusEl = document.getElementById('searchStatus');
@@ -1129,9 +1324,41 @@
       statusEl.textContent = '正在搜索...';
       listEl.innerHTML = '';
 
-      let items = [];
+      const amapKey = getAmapKey();
 
-      // 优先 Nominatim
+      // 优先走高德官方搜索
+      if (amapKey) {
+        try {
+          const amapItems = await searchWithAmap(q, amapKey);
+          if (amapItems.length === 0) {
+            statusEl.textContent = '高德未搜到该关键词，请尝试精简或核对地名。';
+            return;
+          }
+          statusEl.textContent = `高德找到 ${amapItems.length} 个结果，点击即可精准定位：`;
+          amapItems.forEach((item) => {
+            const btn = document.createElement('button');
+            btn.className = 'search-item';
+            btn.textContent = item.label;
+            btn.onclick = () => {
+              setPointFromGcj(item.gcjLng, item.gcjLat, true, 17);
+              const favInput = document.getElementById('favNameInput');
+              if (favInput && !favInput.value.trim()) {
+                favInput.value = item.name;
+              }
+              showToast(`已精准定位：${item.name}`);
+            };
+            listEl.appendChild(btn);
+          });
+          return;
+        } catch (err) {
+          statusEl.textContent = err.message || '高德搜索失败，请检查 Key 配置。';
+          document.getElementById('amapKeyPanel').open = true;
+          return;
+        }
+      }
+
+      // 未配高德 Key 时：使用免费开源接口（仅市/区/街道级）
+      let items = [];
       try {
         const url = `https://nominatim.openstreetmap.org/search?format=json&limit=6&accept-language=zh-CN&q=${encodeURIComponent(q)}`;
         const resp = await fetch(url);
@@ -1147,7 +1374,6 @@
         }
       } catch {}
 
-      // 兜底 Photon
       if (items.length === 0) {
         try {
           const pUrl = `https://photon.komoot.io/api/?q=${encodeURIComponent(q)}&limit=6`;
@@ -1170,7 +1396,8 @@
       }
 
       if (items.length === 0) {
-        statusEl.textContent = '未搜到具体门牌，请缩短关键词（如搜区县/街道名），再到高德底图放大点选。';
+        statusEl.textContent = '未搜到小区/门牌：请先在下方填入免费的高德 Web服务 Key，即可开启全网小区秒搜！';
+        document.getElementById('amapKeyPanel').open = true;
         return;
       }
 
@@ -1187,6 +1414,10 @@
         listEl.appendChild(btn);
       });
     }
+
+    document.getElementById('amapKeyInput').addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') saveAmapKey();
+    });
 
     document.getElementById('searchInput').addEventListener('keydown', (e) => {
       if (e.key === 'Enter') searchPlace();
@@ -1378,6 +1609,8 @@
       this.href = 'https://unpkg.com/leaflet@1.9.4/dist/leaflet.css';
     };
 
+    importKeyFromHash();
+    updateAmapKeyUI();
     updateDisplays();
     renderFavorites();
 
