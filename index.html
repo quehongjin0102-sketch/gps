@@ -225,6 +225,7 @@
     }
 
     input[type="text"],
+    textarea,
     select {
       width: 100%;
       height: 38px;
@@ -235,9 +236,19 @@
       color: var(--text);
       background: #fff;
       outline: none;
+      font-family: inherit;
+    }
+
+    textarea {
+      height: auto;
+      min-height: 62px;
+      padding: 8px 10px;
+      resize: vertical;
+      line-height: 1.45;
     }
 
     input[type="text"]:focus,
+    textarea:focus,
     select:focus {
       border-color: var(--primary);
       box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.12);
@@ -701,11 +712,30 @@
               📋 复制坐标
             </button>
             <a id="openGeoBtn" class="btn-link btn-success" href="geo:25.137181,116.995854?q=25.137181,116.995854">
-              🚀 打开 GPS Mock
+              🚀 打开 Kestrel
             </a>
           </div>
           <div class="coord-sub-tip">
-            点击地图或拖动蓝钉即可选点；点 <b>「打开 GPS Mock」</b> 可直接唤起手机定位软件（若弹出选择列表，选 GPS Mock 即可）。
+            用 <b>GPS Mock</b> 请点「复制坐标」切过去粘贴；用 <b>Kestrel</b> 点「打开 Kestrel」可一步直达。
+          </div>
+        </section>
+
+        <!-- 微信分享地址 / 链接一键解析 -->
+        <section class="card">
+          <div class="card-title">
+            <span>💬 微信分享地址 / 链接一键解析</span>
+            <span class="badge badge-green">自动纠偏</span>
+          </div>
+          <textarea id="wechatShareInput" rows="2" placeholder="粘贴微信里复制的位置文字、高德/腾讯/百度分享文案或带坐标链接..."></textarea>
+          <div style="display:flex; gap:6px; margin-top:8px;">
+            <button class="btn-primary" style="flex:1; height:36px;" onclick="pasteAndParseWechat()">📋 一键粘贴并解析</button>
+            <button class="btn-secondary" style="height:36px;" onclick="parseWechatShare()">解析定位</button>
+            <button class="btn-secondary" style="height:36px; padding:0 10px;" onclick="clearWechatShare()">清空</button>
+          </div>
+          <div id="wechatStatus" class="status-msg"></div>
+          <div id="wechatResults" class="search-results"></div>
+          <div class="help-note">
+            支持：微信位置文字（如「地点名 + 详细地址」）、高德/腾讯/百度分享文案、带经纬度链接；解析后自动换算成 6 位 WGS-84 坐标。
           </div>
         </section>
 
@@ -1418,6 +1448,275 @@
     document.getElementById('amapKeyInput').addEventListener('keydown', (e) => {
       if (e.key === 'Enter') saveAmapKey();
     });
+
+    // ========= 6.5 微信分享地址 / 地图分享文案智能解析 =========
+    function clearWechatShare() {
+      document.getElementById('wechatShareInput').value = '';
+      document.getElementById('wechatStatus').textContent = '';
+      document.getElementById('wechatResults').innerHTML = '';
+    }
+
+    async function pasteAndParseWechat() {
+      const box = document.getElementById('wechatShareInput');
+      if (navigator.clipboard && navigator.clipboard.readText) {
+        try {
+          const text = await navigator.clipboard.readText();
+          if (text && text.trim()) {
+            box.value = text.trim();
+            await parseWechatShare();
+            return;
+          }
+          showToast('剪贴板为空，请先在微信复制地址或分享链接');
+          return;
+        } catch {
+          showToast('浏览器未授权读取剪贴板，请长按输入框手动粘贴后点「解析定位」');
+          box.focus();
+          return;
+        }
+      }
+      showToast('请长按输入框手动粘贴后点「解析定位」');
+      box.focus();
+    }
+
+    function normalizeLatLngPair(a, b, defaultOrder = 'latlng') {
+      const n1 = parseFloat(a);
+      const n2 = parseFloat(b);
+      if (Number.isNaN(n1) || Number.isNaN(n2)) return null;
+      let lat, lng;
+      if (n1 > 60 && Math.abs(n2) <= 60) {
+        lng = n1;
+        lat = n2;
+      } else if (n2 > 60 && Math.abs(n1) <= 60) {
+        lat = n1;
+        lng = n2;
+      } else if (defaultOrder === 'lnglat') {
+        lng = n1;
+        lat = n2;
+      } else {
+        lat = n1;
+        lng = n2;
+      }
+      if (Math.abs(lat) > 90 || Math.abs(lng) > 180) return null;
+      return { lat, lng };
+    }
+
+    function extractTitleFromShare(raw) {
+      // 1. URL query title/name
+      const urlTitle = raw.match(/(?:[?&;](?:name|title|poiname|addr)=)([^&;\s\n]+)/i);
+      if (urlTitle && urlTitle[1]) {
+        try {
+          return decodeURIComponent(urlTitle[1].replace(/\+/g, ' ')).trim();
+        } catch {}
+      }
+      // 2. 【地名】
+      const bracket = raw.match(/【([^【】]{2,40})】/);
+      if (bracket && bracket[1]) return bracket[1].trim();
+      return '';
+    }
+
+    function extractDirectCoordsFromShare(raw) {
+      let decoded = raw;
+      try {
+        decoded = decodeURIComponent(raw);
+      } catch {}
+
+      const title = extractTitleFromShare(raw);
+
+      // 1. 腾讯地图 pointx(lng) & pointy(lat)
+      const qqXY = decoded.match(/pointx=([-\d.]+)[^0-9.-]+pointy=([-\d.]+)/i) || decoded.match(/pointy=([-\d.]+)[^0-9.-]+pointx=([-\d.]+)/i);
+      if (qqXY) {
+        const isYX = /pointy=/i.test(qqXY[0].slice(0, 8));
+        const pair = normalizeLatLngPair(qqXY[1], qqXY[2], isYX ? 'latlng' : 'lnglat');
+        if (pair) return { ...pair, crs: 'gcj02', source: '腾讯地图链接（GCJ-02）', title };
+      }
+
+      // 2. 腾讯地图 coord:lat,lng 或 coord=lat,lng 或 center=lat,lng
+      const qqCoord = decoded.match(/(?:coord[:=]|center=)([-\d.]+)\s*,\s*([-\d.]+)/i);
+      if (qqCoord) {
+        const pair = normalizeLatLngPair(qqCoord[1], qqCoord[2], 'latlng');
+        if (pair) return { ...pair, crs: 'gcj02', source: '微信/腾讯地图链接（GCJ-02）', title };
+      }
+
+      // 3. 高德地图 position=lng,lat
+      const amapPos = decoded.match(/position=([-\d.]+)\s*,\s*([-\d.]+)/i);
+      if (amapPos) {
+        const pair = normalizeLatLngPair(amapPos[1], amapPos[2], 'lnglat');
+        if (pair) return { ...pair, crs: 'gcj02', source: '高德地图链接（GCJ-02）', title };
+      }
+
+      // 4. 百度地图 location=lat,lng（默认 BD-09，除非显式 gcj02）
+      if (/baidu\.com/i.test(decoded)) {
+        const bdLoc = decoded.match(/location=([-\d.]+)\s*,\s*([-\d.]+)/i);
+        if (bdLoc) {
+          const pair = normalizeLatLngPair(bdLoc[1], bdLoc[2], 'latlng');
+          const isGcj = /coord_type=gcj02/i.test(decoded);
+          if (pair) return { ...pair, crs: isGcj ? 'gcj02' : 'bd09', source: isGcj ? '百度链接（GCJ-02）' : '百度地图链接（BD-09）', title };
+        }
+      }
+
+      // 5. 通用 lat=... & lng/lon=...
+      const latMatch = decoded.match(/(?:latitude|lat|北纬|纬度)[\s:=：]*([-\d.]+)/i);
+      const lngMatch = decoded.match(/(?:longitude|lng|lon|东经|经度)[\s:=：]*([-\d.]+)/i);
+      if (latMatch && lngMatch) {
+        const pair = normalizeLatLngPair(latMatch[1], lngMatch[1], 'latlng');
+        if (pair) {
+          const crs = /baidu/i.test(decoded) ? 'bd09' : (/google|openstreetmap|osm|wgs/i.test(decoded) ? 'wgs84' : 'gcj02');
+          return { ...pair, crs, source: `链接/文本坐标（${crs.toUpperCase()}）`, title };
+        }
+      }
+
+      // 6. 苹果地图 / 谷歌地图 / geo:
+      const geoOrMap = decoded.match(/(?:geo:|ll=|q=|@|location=)([-\d.]+)\s*,\s*([-\d.]+)/i);
+      if (geoOrMap) {
+        const pair = normalizeLatLngPair(geoOrMap[1], geoOrMap[2], 'latlng');
+        if (pair) {
+          const crs = /amap|qq\.com|apple\.com/i.test(decoded) ? 'gcj02' : 'wgs84';
+          return { ...pair, crs, source: `地图链接坐标（${crs.toUpperCase()}）`, title };
+        }
+      }
+
+      // 7. 任意聊天文本里直接夹带的坐标对（例如 25.134365, 117.000652 或 117.000652,25.134365）
+      const plainPair = decoded.match(/(?:^|[^\d.])(\d{1,3}\.\d{3,})\s*[,，\s]\s*(\d{1,3}\.\d{3,})(?:$|[^\d.])/);
+      if (plainPair) {
+        const pair = normalizeLatLngPair(plainPair[1], plainPair[2], 'latlng');
+        if (pair) {
+          return { ...pair, crs: 'gcj02', source: '文本经纬度（按高德/微信 GCJ-02 识别）', title };
+        }
+      }
+
+      return null;
+    }
+
+    function extractAddressCandidatesFromShare(raw) {
+      // 提取【地点名】作为候选之一
+      const bracketMatch = raw.match(/【([^【】]{2,50})】/);
+      const bracketName = bracketMatch ? bracketMatch[1].trim() : '';
+
+      // 去掉网址、常见分享噪音词
+      const cleanedText = raw
+        .replace(/https?:\/\/[^\s\u4e00-\u9fa5]+/gi, ' ')
+        .replace(/\[位置\]/g, ' ')
+        .replace(/复制(?:这条|这段|整段)[\s\S]*$/g, '')
+        .replace(/打开(?:高德地图|腾讯地图|百度地图)[\s\S]*$/g, '')
+        .replace(/(?:分享位置|我的位置|当前位置|定位|位置|地址)\s*[:：]/g, ' ')
+        .replace(/[【】「」『』]/g, ' ');
+
+      const lines = cleanedText
+        .split(/[\r\n]+/)
+        .map((l) => l.replace(/\s+/g, ' ').trim())
+        .filter((l) => l.length >= 2 && !/^(点击查看|查看详情|导航|分享)$/.test(l));
+
+      const candidates = [];
+      // 如果有两行（微信常见：第一行地点名，第二行省市区详细地址），优先组合搜索，再分别兜底
+      if (lines.length >= 2) {
+        candidates.push(`${lines[1]} ${lines[0]}`);
+        candidates.push(lines[1]);
+        candidates.push(lines[0]);
+      } else if (lines.length === 1) {
+        candidates.push(lines[0]);
+      }
+      if (bracketName && !candidates.includes(bracketName)) {
+        candidates.push(bracketName);
+      }
+      return candidates.filter((c) => c.length >= 2);
+    }
+
+    async function parseWechatShare() {
+      const raw = document.getElementById('wechatShareInput').value.trim();
+      const statusEl = document.getElementById('wechatStatus');
+      const listEl = document.getElementById('wechatResults');
+      listEl.innerHTML = '';
+
+      if (!raw) {
+        showToast('请先粘贴微信分享的地址或链接');
+        return;
+      }
+
+      // 1. 优先直接提取经纬度坐标（最精准，0 误差）
+      const direct = extractDirectCoordsFromShare(raw);
+      if (direct) {
+        let gcj;
+        if (direct.crs === 'wgs84') {
+          gcj = wgs84ToGcj02(direct.lng, direct.lat);
+        } else if (direct.crs === 'bd09') {
+          gcj = bd09ToGcj02(direct.lng, direct.lat);
+        } else {
+          gcj = { lng: direct.lng, lat: direct.lat };
+        }
+        setPointFromGcj(gcj.lng, gcj.lat, true, 17);
+        if (direct.title) {
+          const favInput = document.getElementById('favNameInput');
+          if (favInput && !favInput.value.trim()) favInput.value = direct.title;
+        }
+        statusEl.textContent = `✅ 已直接解析出精准坐标（${direct.source}），已自动转为上方 WGS-84 坐标！`;
+        showToast('解析成功！可直接点上方复制坐标');
+        return;
+      }
+
+      // 2. 没有直接坐标 -> 提取地点名称/详细地址，调用高德搜索自动定位
+      const candidates = extractAddressCandidatesFromShare(raw);
+      const hasShortUrl = /https?:\/\/(?:surl\.amap\.com|j\.map\.baidu\.com|map\.qq\.com|t\.cn|dwz)/i.test(raw);
+
+      if (candidates.length === 0) {
+        if (hasShortUrl) {
+          statusEl.textContent = '⚠️ 这是一条纯短链接（无地名文字），浏览器无法直接展开短链。请连同微信里的「地点名称/地址文字」一起复制过来，或在浏览器打开该短链后复制展开后的长网址粘贴到这里。';
+        } else {
+          statusEl.textContent = '未能识别出有效地址或坐标，请检查粘贴内容。';
+        }
+        return;
+      }
+
+      const amapKey = getAmapKey();
+      if (!amapKey) {
+        statusEl.textContent = `已提取地址「${candidates[0]}」，但尚未配置高德 Key。请先在下方填入高德 Web服务 Key，再点「解析定位」。`;
+        document.getElementById('amapKeyPanel').open = true;
+        return;
+      }
+
+      statusEl.textContent = `已提取地址「${candidates[0]}」，正在用高德精准匹配...`;
+
+      let results = [];
+      let usedQuery = candidates[0];
+      try {
+        for (const q of candidates) {
+          const found = await searchWithAmap(q, amapKey);
+          if (found.length > 0) {
+            results = found;
+            usedQuery = q;
+            break;
+          }
+        }
+      } catch (err) {
+        statusEl.textContent = err.message || '高德解析失败，请检查 Key 配置。';
+        return;
+      }
+
+      if (results.length === 0) {
+        statusEl.textContent = `高德未匹配到「${candidates[0]}」，请删去多余文字后重试。`;
+        return;
+      }
+
+      // 自动定位到最匹配的第 1 条
+      const best = results[0];
+      setPointFromGcj(best.gcjLng, best.gcjLat, true, 17);
+      const favInput = document.getElementById('favNameInput');
+      if (favInput && !favInput.value.trim()) favInput.value = best.name;
+
+      statusEl.textContent = `✅ 已自动定位到「${best.name}」（关键词：${usedQuery}），如不符可在下方切换候选点：`;
+      showToast(`已定位：${best.name}`);
+
+      results.slice(0, 6).forEach((item) => {
+        const btn = document.createElement('button');
+        btn.className = 'search-item';
+        btn.textContent = item.label;
+        btn.onclick = () => {
+          setPointFromGcj(item.gcjLng, item.gcjLat, true, 17);
+          if (favInput) favInput.value = item.name;
+          showToast(`已切换：${item.name}`);
+        };
+        listEl.appendChild(btn);
+      });
+    }
 
     document.getElementById('searchInput').addEventListener('keydown', (e) => {
       if (e.key === 'Enter') searchPlace();
